@@ -1,0 +1,20 @@
+# work-track configuration
+# Copy to ~/.config/work-track/config.yaml
+
+gcp_project: your-project-id
+gcp_location: us-central1
+
+# Gemini model for summarization
+gemini_model: gemini-2.0-flash
+
+# Work log storage directory
+work_dir: ~/work_tracking
+
+# Summarization prompt
+summarize_prompt: |
+  Summarize this work log entry into a brief, concise statement.
+  Keep it under 15 words. Use past tense. No filler words.
+
+  Entry: {text}
+
+  Summary:
