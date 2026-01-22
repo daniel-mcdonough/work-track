@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+import re
+import subprocess
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+import argparse
+from google.cloud import speech
+import yaml
+import vertexai
+from vertexai.generative_models import GenerativeModel
+
+CONFIG_PATH = Path.home() / '.config' / 'work-track' / 'config.yaml'
+
+DEFAULT_CONFIG = {
+    'gcp_project': None,
+    'gcp_location': 'us-central1',
+    'gemini_model': 'gemini-2.0-flash',
+    'work_dir': '~/work_tracking',
+    'summarize_prompt': '''Summarize this work log entry into a brief, concise statement.
+Keep it under 15 words. Use past tense. No filler words.
+
+Entry: {text}
+
+Summary:'''
+}
+
+
+def load_config():
+    """Load config from file, with defaults"""
+    config = DEFAULT_CONFIG.copy()
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH) as f:
+            user_config = yaml.safe_load(f) or {}
+            config.update(user_config)
+    if not config['gcp_project']:
+        print(f"Error: gcp_project not set. Create config at {CONFIG_PATH}")
+        sys.exit(1)
+    return config
+
+
+CONFIG = load_config()
+
+# Common abbreviations to reduce token count
+ABBREVIATIONS = {
+    # Common verbs
+    'created': 'crtd',
+    'updated': 'upd',
+    'deleted': 'del',
+    'implemented': 'impl',
+    'submitted': 'sbmt',
+    'responded': 'resp',
+    'reviewed': 'rvwd',
+    'fixed': 'fxd',
+    'completed': 'cmpl',
+    'started': 'strt',
+    'finished': 'fnsh',
+    'investigated': 'invstg',
+    'debugged': 'dbg',
+    'deployed': 'dply',
+    'configured': 'cfg',
+    
+    # Common nouns
+    'database': 'db',
+    'request': 'req',
+    'ticket': 'tkt',
+    'project': 'proj',
+    'meeting': 'mtg',
+    'documentation': 'docs',
+    'repository': 'repo',
+    'environment': 'env',
+    'production': 'prod',
+    'development': 'dev',
+    'application': 'app',
+    'service': 'svc',
+    'feature': 'feat',
+    'bugfix': 'fix',
+    
+    # Common phrases
+    'pull request': 'PR',
+    'code review': 'CR',
+    'stand up': 'standup',
+    'followed up': 'f/u',
+    'worked on': 'wrkd',
+}
+
+# Words to remove entirely (stop words)
+STOP_WORDS = {
+    'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this',
+    'have', 'has', 'had', 'will', 'would', 'could', 'should',
+    'been', 'being', 'very', 'really', 'just', 'only', 'also',
+    'about', 'over', 'through', 'during', 'before', 'after',
+    'some', 'such', 'than', 'too', 'more', 'most', 'other',
+    'another', 'much', 'many', 'those', 'these', 'their'
+}
+
+def compress_text(text):
+    """Compress text for token efficiency"""
+    # Convert to lowercase for processing
+    text_lower = text.lower()
+    
+    # Apply abbreviations (case-insensitive)
+    for full, abbr in ABBREVIATIONS.items():
+        # Use word boundaries to avoid partial replacements
+        pattern = r'\b' + re.escape(full) + r'\b'
+        text_lower = re.sub(pattern, abbr, text_lower, flags=re.IGNORECASE)
+    
+    # Remove stop words
+    words = text_lower.split()
+    words = [w for w in words if w.lower() not in STOP_WORDS]
+    text_lower = ' '.join(words)
+    
+    # Remove excessive whitespace
+    text_lower = ' '.join(text_lower.split())
+    
+    return text_lower
+
+def get_file_path():
+    """Generate the file path for today's notes"""
+    base_dir = Path(CONFIG['work_dir']).expanduser()
+    now = datetime.now()
+    
+    month_dir = base_dir / str(now.year) / f"{now.month:02d}"
+    month_dir.mkdir(parents=True, exist_ok=True)
+    
+    day_file = month_dir / f"{now.day:02d}.txt"
+    return day_file
+
+def add_note(note_text, compress=False):
+    """Add a note to today's file"""
+    file_path = get_file_path()
+    time_str = datetime.now().strftime('%H:%M:%S')
+    
+    # Compress the note if enabled
+    if compress:
+        note_text = compress_text(note_text)
+    
+    # Format: HH:MM:SS - note_text
+    entry = f"{time_str} - {note_text}\n"
+    
+    # Append to file
+    with open(file_path, 'a') as f:
+        f.write(entry)
+    
+    return file_path, entry
+
+def get_yesterday_path():
+    """Get yesterday's file path, handling weekends"""
+    now = datetime.now()
+    
+    # If today is Monday (0), go back to Friday (-3 days)
+    if now.weekday() == 0:
+        days_back = 3
+    else:
+        days_back = 1
+    
+    yesterday = now - timedelta(days=days_back)
+    base_dir = Path(CONFIG['work_dir']).expanduser()
+    month_dir = base_dir / str(yesterday.year) / f"{yesterday.month:02d}"
+    day_file = month_dir / f"{yesterday.day:02d}.txt"
+    return day_file, yesterday
+
+def show_today():
+    """Display today's notes"""
+    file_path = get_file_path()
+    if file_path.exists():
+        with open(file_path, 'r') as f:
+            content = f.read()
+            print(f"=== Today's Notes ({file_path.name}) ===")
+            print(content)
+            
+            # Show token estimate
+            tokens = len(content.split())
+            print(f"\n~ {tokens} tokens (estimated)")
+    else:
+        print("No notes for today yet.")
+
+def show_yesterday():
+    """Display yesterday's notes (or Friday's if today is Monday)"""
+    file_path, date = get_yesterday_path()
+    date_str = date.strftime('%Y-%m-%d')
+    
+    if file_path.exists():
+        with open(file_path, 'r') as f:
+            content = f.read()
+            day_name = date.strftime('%A')
+            print(f"=== {day_name}'s Notes ({date_str}) ===")
+            print(content)
+            
+            # Show token estimate
+            tokens = len(content.split())
+            print(f"\n~ {tokens} tokens (estimated)")
+    else:
+        print(f"No notes for {date_str}.")
+
+def record_audio():
+    """Record audio until Enter pressed, return path to WAV file"""
+    temp_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
+    temp_path = temp_file.name
+    temp_file.close()
+
+    # Start sox recording: 16kHz mono WAV
+    print("Recording... press Enter when done")
+    proc = subprocess.Popen(
+        ['sox', '-d', '-r', '16000', '-c', '1', '-b', '16', temp_path],
+        stderr=subprocess.DEVNULL
+    )
+
+    start_time = datetime.now()
+    input()  # Wait for Enter
+    proc.terminate()
+    proc.wait()
+
+    duration = (datetime.now() - start_time).seconds
+    print(f"[Recording for {duration} seconds]")
+
+    return temp_path
+
+
+def transcribe_audio(audio_path):
+    """Send audio to Google Speech-to-Text, return text"""
+    client = speech.SpeechClient(
+        client_options={'quota_project_id': CONFIG['gcp_project']}
+    )
+
+    with open(audio_path, 'rb') as f:
+        audio_content = f.read()
+
+    audio = speech.RecognitionAudio(content=audio_content)
+    config = speech.RecognitionConfig(
+        encoding=speech.RecognitionConfig.AudioEncoding.LINEAR16,
+        sample_rate_hertz=16000,
+        language_code='en-US',
+    )
+
+    # Check duration: 16kHz * 16-bit = 32000 bytes/sec, 60 sec limit for sync
+    duration_sec = len(audio_content) / 32000
+    if duration_sec > 55:
+        # Use async for longer audio
+        operation = client.long_running_recognize(config=config, audio=audio)
+        response = operation.result(timeout=300)
+    else:
+        response = client.recognize(config=config, audio=audio)
+
+    transcript = ''
+    for result in response.results:
+        transcript += result.alternatives[0].transcript
+
+    return transcript.strip()
+
+
+def summarize_text(text):
+    """Summarize text using Gemini via Vertex AI"""
+    vertexai.init(project=CONFIG['gcp_project'], location=CONFIG['gcp_location'])
+    model = GenerativeModel(CONFIG['gemini_model'])
+
+    prompt = CONFIG['summarize_prompt'].format(text=text)
+    response = model.generate_content(prompt)
+    return response.text.strip()
+
+
+def voice_entry(summarize=False):
+    """Record, transcribe, confirm, and save entry"""
+    while True:
+        # Record audio
+        audio_path = record_audio()
+
+        try:
+            # Transcribe
+            print()
+            transcript = transcribe_audio(audio_path)
+
+            if not transcript:
+                print("No speech detected.")
+                choice = input("[r]etry, [c]ancel? ").lower().strip()
+                if choice == 'r':
+                    continue
+                return
+
+            print(f'Transcription: "{transcript}"')
+
+            # Summarize if requested
+            if summarize:
+                print("Summarizing...")
+                summary = summarize_text(transcript)
+                print(f'Summary: "{summary}"')
+                text_to_save = summary
+            else:
+                text_to_save = transcript
+
+            print()
+
+            # Prompt for action
+            choice = input("[s]ave, [e]dit, [r]etry, [c]ancel? ").lower().strip()
+
+            if choice == 's':
+                file_path, _ = add_note(text_to_save)
+                print(f"✓ {file_path}")
+                return
+            elif choice == 'e':
+                edited = input("Edit: ") or text_to_save
+                file_path, _ = add_note(edited)
+                print(f"✓ {file_path}")
+                return
+            elif choice == 'r':
+                continue
+            else:  # cancel or anything else
+                print("Cancelled.")
+                return
+        finally:
+            # Clean up temp file
+            if os.path.exists(audio_path):
+                os.unlink(audio_path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Track work activities for daily standups')
+    parser.add_argument('note', nargs='*', help='Note text (if not provided, reads from stdin)')
+    parser.add_argument('-s', '--show', action='store_true', help='Show today\'s notes')
+    parser.add_argument('-y', '--yesterday', action='store_true', help='Show yesterday\'s notes (or Friday if today is Monday)')
+    parser.add_argument('-c', '--compress', action='store_true', help='Compress text to reduce tokens (abbreviates common words)')
+    parser.add_argument('-t', '--test', action='store_true', help='Test compression without saving')
+    parser.add_argument('--today', action='store_true', help='Show today\'s notes (same as -s)')
+    parser.add_argument('-v', '--voice', action='store_true', help='Record voice and transcribe')
+    parser.add_argument('-g', '--summarize', action='store_true', help='Summarize text with Gemini before saving')
+
+    args = parser.parse_args()
+    
+    # Show yesterday's notes
+    if args.yesterday:
+        show_yesterday()
+        return
+    
+    # Show today's notes
+    if args.show or args.today:
+        show_today()
+        return
+
+    # Voice recording
+    if args.voice:
+        voice_entry(summarize=args.summarize)
+        return
+
+    # Test compression
+    if args.test:
+        test_text = ' '.join(args.note) if args.note else input("Enter text to test: ")
+        original = test_text
+        compressed = compress_text(test_text)
+        print(f"Original ({len(original.split())} tokens): {original}")
+        print(f"Compressed ({len(compressed.split())} tokens): {compressed}")
+        print(f"Reduction: {(1 - len(compressed.split())/len(original.split()))*100:.1f}%")
+        return
+    
+    # Get note text
+    if args.note:
+        note_text = ' '.join(args.note)
+    else:
+        print("Note (Ctrl+D to save):")
+        note_text = sys.stdin.read().strip()
+    
+    if not note_text:
+        print("No note provided.")
+        return
+    
+    # Add the note
+    file_path, entry = add_note(note_text, compress=args.compress)
+    print(f"✓ {file_path}")
+    if args.compress:
+        print(f"Saved (compressed): {entry.strip()}")
+
+if __name__ == '__main__':
+    main()
